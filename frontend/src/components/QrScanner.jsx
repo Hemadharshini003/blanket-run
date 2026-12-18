@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Html5Qrcode } from "html5-qrcode";
+import { Button } from "./ui";
 
 /**
  * Parse a scanned QR payload (`{claimId, token}`) or a raw manually entered token.
@@ -168,10 +169,10 @@ export default function QrScanner({ onResult, onClose, title = "Scan QR Code", d
   return (
     <div className="qr-panel">
       <div className="section-header">
-        <strong>{title}</strong>
-        <button type="button" className="secondary" onClick={onClose} disabled={disabled}>
+        <strong>📷 {title}</strong>
+        <Button variant="secondary" onClick={onClose} disabled={disabled}>
           Cancel
-        </button>
+        </Button>
       </div>
 
       {cameraMessage && <div className="state-box">{cameraMessage}</div>}
@@ -192,9 +193,9 @@ export default function QrScanner({ onResult, onClose, title = "Scan QR Code", d
           onChange={(e) => setManualCode(e.target.value)}
           disabled={disabled}
         />
-        <button type="submit" disabled={disabled || !manualCode.trim()}>
+        <Button type="submit" disabled={disabled || !manualCode.trim()}>
           Submit Code
-        </button>
+        </Button>
       </form>
     </div>
   );

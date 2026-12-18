@@ -12,6 +12,7 @@ from botocore.exceptions import ClientError
 
 from claims import (
     BUNDLES_TABLE,
+    DONATIONS_TABLE,
     REQUESTS_TABLE,
     SHELTERS_TABLE,
     get_dynamodb_resource,
@@ -56,7 +57,13 @@ def reset_demo() -> None:
         except ClientError as exc:
             print(f"[WARN] Could not prune {table_name}: {exc.response['Error'].get('Message', exc)}")
 
-    # Clears Claims and resets baseline Bundles, Shelters, and Requests.
+    # Clears Claims, Donations (if table exists), and resets baseline Bundles, Shelters, and Requests.
+    try:
+        removed_don = _prune_extra_items(ddb, DONATIONS_TABLE, "donationId", set())
+        print(f"[RESET] Cleared {removed_don} item(s) from {DONATIONS_TABLE}.")
+    except ClientError as exc:
+        print(f"[WARN] Could not clear {DONATIONS_TABLE}: {exc.response['Error'].get('Message', exc)}")
+
     seed()
     print("[RESET] Demo state is clean and ready.")
 

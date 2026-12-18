@@ -92,6 +92,13 @@ export const approveShelter = (shelterId) =>
     method: "POST",
   });
 
+export const rejectShelter = (shelterId) =>
+  apiRequest(`/shelters/${encodeURIComponent(shelterId)}/reject`, {
+    method: "POST",
+  });
+
+export const getOrganiserSummary = () => apiRequest("/organiser/summary");
+
 export const createClaim = (payload) =>
   apiRequest("/claims", { method: "POST", body: payload });
 
@@ -123,3 +130,26 @@ export const getClaimQr = (claimId, volunteerName) =>
   apiRequest(
     `/claims/${encodeURIComponent(claimId)}/qr?volunteer=${encodeURIComponent(volunteerName)}`
   );
+
+export const getNearbyPoints = (lat, lng) =>
+  apiRequest(`/points/nearby?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`);
+
+export const pledgeDonation = (payload) =>
+  apiRequest("/donations", { method: "POST", body: payload });
+
+export const getDonations = ({ donorId, collectionPoint, pointId } = {}) => {
+  const params = new URLSearchParams();
+  if (donorId) params.set("donorId", donorId);
+  if (collectionPoint) params.set("collectionPoint", collectionPoint);
+  if (pointId) params.set("pointId", pointId);
+  return apiRequest(`/donations?${params.toString()}`);
+};
+
+export const confirmDonation = (donationId, received_qty) =>
+  apiRequest(`/donations/${encodeURIComponent(donationId)}/confirm`, {
+    method: "POST",
+    body: received_qty !== undefined ? { received_qty } : {},
+  });
+
+export const cancelDonation = (donationId) =>
+  apiRequest(`/donations/${encodeURIComponent(donationId)}/cancel`, { method: "POST" });

@@ -11,7 +11,8 @@ import {
 import QrCodeCanvas from "./QrCodeCanvas";
 import QrScanner, { parseQrPayload } from "./QrScanner";
 import UrgencyBadge from "./UrgencyBadge";
-import { formatCountdown } from "../utils";
+import { formatCountdown, formatUpdatedLabel, useVisibilityPoll } from "../utils";
+import { Button, Card, EmptyState, ProgressBar, SkeletonList, StatusPill } from "./ui";
 
 const DEFAULT_COORDS = { lat: 11.0168, lng: 76.9558 };
 
@@ -39,6 +40,7 @@ export default function VolunteerScreen({ volunteerName, demoTemp, onToast }) {
   const [realQtyInput, setRealQtyInput] = useState("");
   const [showQrClaimId, setShowQrClaimId] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [updatedAt, setUpdatedAt] = useState(0);
 
   // Ask browser for GPS coordinates once; fall back cleanly to Coimbatore defaults.
   useEffect(() => {
@@ -81,6 +83,7 @@ export default function VolunteerScreen({ volunteerName, demoTemp, onToast }) {
       setClaims(nextClaims);
       setTrip(tripData.trip || null);
       setTripReason(tripData.reason || "");
+      setUpdatedAt(Date.now());
       setError("");
 
       // Pre-select the first available bundle and open request if none chosen yet.
@@ -101,39 +104,7 @@ export default function VolunteerScreen({ volunteerName, demoTemp, onToast }) {
     }
   }
 
-  // Initial load + 10-second polling that pauses while the browser tab is hidden.
-  useEffect(() => {
-    loadAll();
-    let timerId = null;
-
-    const startPolling = () => {
-      if (timerId !== null) return;
-      timerId = window.setInterval(() => {
-        if (!document.hidden) {
-          loadAll({ silent: true });
-        }
-      }, 10000);
-    };
-
-    const handleVisibility = () => {
-      if (document.hidden) {
-        if (timerId !== null) {
-          window.clearInterval(timerId);
-          timerId = null;
-        }
-      } else {
-        loadAll({ silent: true });
-        startPolling();
-      }
-    };
-
-    if (!document.hidden) startPolling();
-    document.addEventListener("visibilitychange", handleVisibility);
-    return () => {
-      if (timerId !== null) window.clearInterval(timerId);
-      document.removeEventListener("visibilitychange", handleVisibility);
-    };
-  }, [volunteerName, demoTemp, coords.lat, coords.lng]);
+  useVisibilityPoll(loadAll, [volunteerName, demoTemp, coords.lat, coords.lng]);
 
   // 1-second tick for live expiresAt countdowns.
   useEffect(() => {
@@ -250,258 +221,291 @@ export default function VolunteerScreen({ volunteerName, demoTemp, onToast }) {
     <div>
       <section className="section">
         <div className="section-header">
-          <h2>Suggested Trip</h2>
-          {usingDefaultLocation && <span className="badge">Using default location</span>}
+          <h2>📍 Suggested Trip</h2>
+          {usingDefaultLocation && <StatusPill status="open">Using default location</StatusPill>}
         </div>
         {isDemoMode && <div className="demo-banner">Demo: simulated cold night</div>}
-        {loading && <div className="state-box">Finding best trip...</div>}
+        {loading && <SkeletonList count={1} />}
         {!loading && error && <div className="state-box error">{error}</div>}
         {!loading && !error && !trip && (
-          <div className="state-box">
-            <strong>No trip available.</strong> {tripReason}
-          </div>
+          <EmptyState
+            icon="🧭"
+            title="No trip available"
+            description={tripReason || "No pickups nearby yet."}
+          />
         )}
         {!loading && !error && trip && (
-          <div className="card">
-            <div className="card-title">
-              Deliver {trip.totalQty} {trip.request.itemType} to {trip.request.shelterName}:{" "}
-              {trip.stops
-                .map((s) => `${s.qty} at ${s.collectionPoint} (${s.distanceKm} km)`)
-                .join(" + ")}
-            </div>
+          <Card
+            hero
+            title={`Deliver ${trip.totalQty} ${trip.request.itemType} to ${trip.request.shelterName}`}
+            subtitle={trip.stops
+              .map((s) => `${s.qty} at ${s.collectionPoint} (${s.distanceKm} km)`)
+              .join(" → ")}
+            pill={<StatusPill status={trip.request.label}>{trip.request.label}</StatusPill>}
+          >
             <div className="urgency-row">
-              <span className={`badge ${(trip.request.label || "NORMAL").toLowerCase()}`}>
-                {trip.request.label}
+              <span>
+                Score: <strong className="key-num">{trip.request.score}</strong>
               </span>
               <span>
-                Score: <strong>{trip.request.score}</strong>
-              </span>
-              <span>
-                · Total: <strong>{trip.totalKm} km</strong>
+                · Total route: <strong className="key-num">{trip.totalKm} km</strong>
               </span>
             </div>
             <div className="btn-row">
-              <button type="button" disabled={claimingTrip} onClick={handleClaimAll}>
+              <Button disabled={claimingTrip} onClick={handleClaimAll}>
                 {claimingTrip ? "Claiming stops..." : "Claim All"}
-              </button>
+              </Button>
             </div>
-          </div>
+          </Card>
         )}
       </section>
 
-      <section className="section">
-        <div className="section-header">
-          <h2>Claim Items</h2>
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => loadAll({ silent: false })}
-            disabled={loading}
-          >
-            Refresh
-          </button>
-        </div>
-
-        <form className="card form-grid" onSubmit={handleClaimSubmit}>
-          <div>
-            <label htmlFor="claim-bundle">Collection bundle</label>
-            <select
-              id="claim-bundle"
-              value={selectedBundleId}
-              onChange={(e) => setSelectedBundleId(e.target.value)}
-              disabled={bundles.length === 0}
-            >
-              {bundles.map((b) => (
-                <option key={b.bundleId} value={b.bundleId}>
-                  {b.collectionPoint} — {b.itemType} ({b.available} left)
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="claim-request">Shelter request</label>
-            <select
-              id="claim-request"
-              value={selectedRequestId}
-              onChange={(e) => setSelectedRequestId(e.target.value)}
-              disabled={requests.length === 0}
-            >
-              {requests.map((r) => (
-                <option key={r.requestId} value={r.requestId}>
-                  {r.shelterName} — {r.itemType} (needs {r.remaining})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="claim-qty">Quantity</label>
-            <input
-              id="claim-qty"
-              type="number"
-              min="1"
-              step="1"
-              value={quantity}
-              onChange={(e) => setQuantity(e.target.value)}
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={submittingClaim || bundles.length === 0 || requests.length === 0}
-          >
-            {submittingClaim ? "Claiming..." : "Claim Bundle"}
-          </button>
-        </form>
-      </section>
-
-      <section className="section">
-        <div className="section-header">
-          <h2>Shelter Requests</h2>
-        </div>
-        {isDemoMode && <div className="demo-banner">Demo: simulated cold night</div>}
-        {loading && <div className="state-box">Loading requests...</div>}
-        {!loading && error && <div className="state-box error">{error}</div>}
-        {!loading && !error && requests.length === 0 && (
-          <div className="state-box">No shelter requests right now.</div>
-        )}
-        {!loading &&
-          !error &&
-          requests.map((req) => (
-            <div className="card" key={req.requestId}>
-              <div className="card-title">
-                {req.shelterName} — {req.itemType}
+      <div className="grid-2">
+        <div>
+          <section className="section">
+            <div className="section-header">
+              <div>
+                <h2>Claim Items</h2>
+                {updatedAt > 0 && <span className="meta">{formatUpdatedLabel(updatedAt)}</span>}
               </div>
-              <div className="meta">
-                Remaining: <strong>{req.remaining}</strong> (Needed {req.needed} · On the way{" "}
-                {req.onTheWay} · Delivered {req.delivered})
-              </div>
-              <UrgencyBadge urgency={req.urgency} />
+              <Button
+                variant="secondary"
+                onClick={() => loadAll({ silent: false })}
+                disabled={loading}
+              >
+                Refresh
+              </Button>
             </div>
-          ))}
-      </section>
 
-      <section className="section">
-        <div className="section-header">
-          <h2>Available Bundles</h2>
-        </div>
-        {loading && <div className="state-box">Loading bundles...</div>}
-        {!loading && !error && bundles.length === 0 && (
-          <div className="state-box">No bundles available.</div>
-        )}
-        {!loading &&
-          !error &&
-          bundles.map((b) => (
-            <div className="card" key={b.bundleId}>
-              <div className="card-title">
-                {b.collectionPoint} — {b.itemType}
-              </div>
-              <div className="meta">
-                Available: <strong>{b.available}</strong> / {b.total}
-              </div>
-            </div>
-          ))}
-      </section>
-
-      <section className="section">
-        <div className="section-header">
-          <h2>My Claims ({volunteerName})</h2>
-        </div>
-        {loading && <div className="state-box">Loading your claims...</div>}
-        {!loading && !error && claims.length === 0 && (
-          <div className="state-box">No claims yet for {volunteerName}.</div>
-        )}
-        {!loading &&
-          !error &&
-          claims.map((c) => {
-            const bundle = bundleById[c.bundleId];
-            const req = requestById[c.requestId];
-            const isBusy = busyClaimId === c.claimId;
-            const isClaimed = c.status === "claimed";
-            const isPickedUp = c.status === "picked_up";
-
-            return (
-              <div className="card" key={c.claimId}>
-                <div className="section-header">
-                  <span className="card-title">
-                    {bundle ? bundle.collectionPoint : c.bundleId} →{" "}
-                    {req ? req.shelterName : c.requestId}
-                  </span>
-                  <span className={`badge ${c.status}`}>{c.status}</span>
-                </div>
-                <div className="meta">
-                  Qty: <strong>{c.quantity}</strong> · Expires in:{" "}
-                  <strong>
-                    {isClaimed ? formatCountdown(c.expiresAt, nowMs) : c.status}
-                  </strong>
-                </div>
-                <div className="btn-row">
-                  <button
-                    type="button"
-                    disabled={!isClaimed || isBusy}
-                    onClick={() => {
-                      setScanClaimId(c.claimId);
-                      setRealQtyInput(String(c.quantity));
-                    }}
+            <Card>
+              <form className="form-grid" onSubmit={handleClaimSubmit}>
+                <div>
+                  <label htmlFor="claim-bundle">Collection bundle</label>
+                  <select
+                    id="claim-bundle"
+                    value={selectedBundleId}
+                    onChange={(e) => setSelectedBundleId(e.target.value)}
+                    disabled={bundles.length === 0}
                   >
-                    Scan QR at pickup
-                  </button>
-                  {isPickedUp && (
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() =>
-                        setShowQrClaimId((prev) => (prev === c.claimId ? "" : c.claimId))
-                      }
-                    >
-                      {showQrClaimId === c.claimId ? "Hide Delivery QR" : "Show Delivery QR"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="danger"
-                    disabled={!isClaimed || isBusy}
-                    onClick={() => handleReleaseClaim(c.claimId)}
-                  >
-                    {isBusy ? "..." : "Release"}
-                  </button>
+                    {bundles.map((b) => (
+                      <option key={b.bundleId} value={b.bundleId}>
+                        {b.collectionPoint} — {b.itemType} ({b.available} left)
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
-                {scanClaimId === c.claimId && isClaimed && (
-                  <div style={{ marginTop: "10px" }}>
-                    <label htmlFor={`real-qty-${c.claimId}`}>Real count picked up</label>
-                    <input
-                      id={`real-qty-${c.claimId}`}
-                      type="number"
-                      min="1"
-                      step="1"
-                      value={realQtyInput}
-                      onChange={(e) => setRealQtyInput(e.target.value)}
-                      disabled={isBusy}
-                    />
-                    <QrScanner
-                      title="Scan Collection Point QR"
-                      disabled={isBusy}
-                      onClose={() => setScanClaimId("")}
-                      onResult={(raw) => handlePickupScan(c, raw)}
-                    />
-                  </div>
-                )}
+                <div>
+                  <label htmlFor="claim-request">Shelter request</label>
+                  <select
+                    id="claim-request"
+                    value={selectedRequestId}
+                    onChange={(e) => setSelectedRequestId(e.target.value)}
+                    disabled={requests.length === 0}
+                  >
+                    {requests.map((r) => (
+                      <option key={r.requestId} value={r.requestId}>
+                        {r.shelterName} — {r.itemType} (needs {r.remaining})
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-                {showQrClaimId === c.claimId && isPickedUp && (
-                  <div className="qr-panel">
-                    <strong>Show this QR to Shelter at delivery:</strong>
-                    <QrCodeCanvas
-                      value={JSON.stringify({ claimId: c.claimId, token: c.qrToken })}
-                    />
-                    <div className="qr-token-text">Manual token: {c.qrToken}</div>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-      </section>
+                <div>
+                  <label htmlFor="claim-qty">Quantity</label>
+                  <input
+                    id="claim-qty"
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={quantity}
+                    onChange={(e) => setQuantity(e.target.value)}
+                  />
+                </div>
+
+                <Button
+                  type="submit"
+                  disabled={submittingClaim || bundles.length === 0 || requests.length === 0}
+                >
+                  {submittingClaim ? "Claiming..." : "Claim Bundle"}
+                </Button>
+              </form>
+            </Card>
+          </section>
+
+          <section className="section">
+            <div className="section-header">
+              <h2>My Claims ({volunteerName})</h2>
+            </div>
+            {loading && <SkeletonList count={2} />}
+            {!loading && error && <div className="state-box error">{error}</div>}
+            {!loading && !error && claims.length === 0 && (
+              <EmptyState
+                icon="🚚"
+                title={`No claims yet for ${volunteerName}`}
+                description="Claim a bundle or tap Claim All above to get started."
+              />
+            )}
+            {!loading &&
+              !error &&
+              claims.map((c) => {
+                const bundle = bundleById[c.bundleId];
+                const req = requestById[c.requestId];
+                const isBusy = busyClaimId === c.claimId;
+                const isClaimed = c.status === "claimed";
+                const isPickedUp = c.status === "picked_up";
+                const secsLeft = c.expiresAt
+                  ? Math.max(0, Math.floor(c.expiresAt - nowMs / 1000))
+                  : null;
+                const isUnder15m = isClaimed && secsLeft !== null && secsLeft < 900;
+
+                return (
+                  <Card
+                    key={c.claimId}
+                    title={`${bundle ? bundle.collectionPoint : c.bundleId} → ${
+                      req ? req.shelterName : c.requestId
+                    }`}
+                    pill={<StatusPill status={c.status} />}
+                  >
+                    <div className="meta">
+                      Qty: <strong className="key-num">{c.quantity}</strong> · 🕒 Expires:{" "}
+                      <strong className={isUnder15m ? "countdown-amber" : "key-num"}>
+                        {isClaimed ? formatCountdown(c.expiresAt, nowMs) : c.status}
+                      </strong>
+                    </div>
+                    <div className="btn-row">
+                      <Button
+                        disabled={!isClaimed || isBusy}
+                        onClick={() => {
+                          setScanClaimId(c.claimId);
+                          setRealQtyInput(String(c.quantity));
+                        }}
+                      >
+                        Scan QR at pickup
+                      </Button>
+                      {isPickedUp && (
+                        <Button
+                          variant="secondary"
+                          onClick={() =>
+                            setShowQrClaimId((prev) => (prev === c.claimId ? "" : c.claimId))
+                          }
+                        >
+                          {showQrClaimId === c.claimId ? "Hide Delivery QR" : "Show Delivery QR"}
+                        </Button>
+                      )}
+                      <Button
+                        variant="danger"
+                        disabled={!isClaimed || isBusy}
+                        onClick={() => handleReleaseClaim(c.claimId)}
+                      >
+                        {isBusy ? "..." : "Release"}
+                      </Button>
+                    </div>
+
+                    {scanClaimId === c.claimId && isClaimed && (
+                      <div style={{ marginTop: "10px" }}>
+                        <label htmlFor={`real-qty-${c.claimId}`}>Real count picked up</label>
+                        <input
+                          id={`real-qty-${c.claimId}`}
+                          type="number"
+                          min="1"
+                          step="1"
+                          value={realQtyInput}
+                          onChange={(e) => setRealQtyInput(e.target.value)}
+                          disabled={isBusy}
+                        />
+                        <QrScanner
+                          title="Scan Collection Point QR"
+                          disabled={isBusy}
+                          onClose={() => setScanClaimId("")}
+                          onResult={(raw) => handlePickupScan(c, raw)}
+                        />
+                      </div>
+                    )}
+
+                    {showQrClaimId === c.claimId && isPickedUp && (
+                      <div className="qr-panel">
+                        <strong>Show this QR to Shelter at delivery:</strong>
+                        <QrCodeCanvas
+                          value={JSON.stringify({ claimId: c.claimId, token: c.qrToken })}
+                        />
+                        <div className="qr-token-text">Manual token: {c.qrToken}</div>
+                      </div>
+                    )}
+                  </Card>
+                );
+              })}
+          </section>
+        </div>
+
+        <div>
+          <section className="section">
+            <div className="section-header">
+              <h2>🏠 Shelter Requests</h2>
+            </div>
+            {loading && <SkeletonList count={2} />}
+            {!loading && error && <div className="state-box error">{error}</div>}
+            {!loading && !error && requests.length === 0 && (
+              <EmptyState
+                icon="🏠"
+                title="No shelter requests right now"
+                description="Approved shelters appear here sorted by urgency."
+              />
+            )}
+            {!loading &&
+              !error &&
+              requests.map((req) => (
+                <Card
+                  key={req.requestId}
+                  title={`${req.itemType === "jackets" ? "🧥" : "🛏️"} ${req.shelterName} — ${
+                    req.itemType
+                  }`}
+                  subtitle={`Remaining: ${req.remaining} · On the way: ${req.onTheWay} · Delivered: ${req.delivered}`}
+                >
+                  <ProgressBar
+                    value={req.delivered}
+                    max={req.needed}
+                    label="Fulfilled"
+                    variant="green"
+                  />
+                  <UrgencyBadge urgency={req.urgency} />
+                </Card>
+              ))}
+          </section>
+
+          <section className="section">
+            <div className="section-header">
+              <h2>🧣 Available Bundles</h2>
+            </div>
+            {loading && <SkeletonList count={2} />}
+            {!loading && error && <div className="state-box error">{error}</div>}
+            {!loading && !error && bundles.length === 0 && (
+              <EmptyState
+                icon="🧣"
+                title="No bundles available"
+                description="Collection points will appear here once stock is added."
+              />
+            )}
+            {!loading &&
+              !error &&
+              bundles.map((b) => (
+                <Card
+                  key={b.bundleId}
+                  title={`${b.itemType === "jackets" ? "🧥" : "🛏️"} ${b.collectionPoint} — ${
+                    b.itemType
+                  }`}
+                >
+                  <ProgressBar
+                    value={b.available}
+                    max={b.total}
+                    label="Available"
+                    variant="blue"
+                  />
+                </Card>
+              ))}
+          </section>
+        </div>
+      </div>
     </div>
   );
 }

@@ -337,16 +337,17 @@ def _handle_get_shelters(query: dict[str, Any]) -> dict[str, Any]:
     return _response(200, {"shelters": shelters})
 
 
-def _handle_approve_shelter(shelter_id: str) -> dict[str, Any]:
+def _set_shelter_status(shelter_id: str, new_status: str) -> dict[str, Any]:
+    """Set shelter status (APPROVED or REJECTED) only if the shelter exists."""
     table = claims.get_dynamodb_resource().Table(claims.SHELTERS_TABLE)
     try:
         resp = table.update_item(
             Key={"shelterId": shelter_id},
-            UpdateExpression="SET #st = :approved",
-            # Only approve a shelter that actually exists in the Shelters table.
+            UpdateExpression="SET #st = :st",
+            # Only update status if the shelter actually exists in the Shelters table.
             ConditionExpression="attribute_exists(shelterId)",
             ExpressionAttributeNames={"#st": "status"},
-            ExpressionAttributeValues={":approved": "APPROVED"},
+            ExpressionAttributeValues={":st": new_status},
             ReturnValues="ALL_NEW",
         )
         return _response(200, {"shelter": resp["Attributes"]})
@@ -354,6 +355,60 @@ def _handle_approve_shelter(shelter_id: str) -> dict[str, Any]:
         if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
             return _response(404, {"message": f"Shelter {shelter_id} not found"})
         raise
+
+
+def _handle_organiser_summary() -> dict[str, Any]:
+    """Return summary stats tiles and count-mismatch claims for the Organiser dashboard."""
+    bundles = _scan_all(claims.BUNDLES_TABLE)
+    requests = _scan_all(claims.REQUESTS_TABLE)
+    claims_list = _scan_all(claims.CLAIMS_TABLE)
+
+    total_donated = sum(int(b.get("total", 0)) for b in bundles)
+    total_delivered = sum(int(r.get("delivered", 0)) for r in requests)
+    open_requests = sum(
+        1
+        for r in requests
+        if max(0, int(r.get("needed", 0)) - int(r.get("delivered", 0)) - int(r.get("onTheWay", 0))) > 0
+    )
+    active_claims = sum(
+        1 for c in claims_list if c.get("status") in ("claimed", "picked_up")
+    )
+
+    bundle_names = {b["bundleId"]: b.get("collectionPoint", b["bundleId"]) for b in bundles if "bundleId" in b}
+    request_names = {r["requestId"]: r.get("shelterName", r["requestId"]) for r in requests if "requestId" in r}
+
+    mismatches: list[dict[str, Any]] = []
+    for c in claims_list:
+        if c.get("countMismatch") is True:
+            picked_qty = int(c.get("pickedUpQty", c.get("quantity", 0)))
+            delivered_qty = int(c.get("deliveredQty", c.get("quantity", 0)))
+            mismatches.append(
+                {
+                    "claimId": c["claimId"],
+                    "volunteerName": c.get("volunteerName", ""),
+                    "collectionPoint": bundle_names.get(c.get("bundleId", ""), c.get("bundleId", "")),
+                    "shelterName": request_names.get(c.get("requestId", ""), c.get("requestId", "")),
+                    "pickedUpQty": picked_qty,
+                    "deliveredQty": delivered_qty,
+                    "mismatchNote": c.get("mismatchNote")
+                    or f"COUNT MISMATCH: picked up {picked_qty}, delivered {delivered_qty}",
+                    "createdAt": int(c.get("createdAt", 0)),
+                }
+            )
+    mismatches.sort(key=lambda m: -m["createdAt"])
+
+    return _response(
+        200,
+        {
+            "stats": {
+                "totalDonated": total_donated,
+                "totalDelivered": total_delivered,
+                "openRequests": open_requests,
+                "activeClaims": active_claims,
+            },
+            "mismatches": mismatches,
+        },
+    )
 
 
 def _handle_post_requests(body: dict[str, Any]) -> dict[str, Any]:
@@ -537,6 +592,157 @@ def _handle_get_claim_qr(claim_id: str, query: dict[str, Any]) -> dict[str, Any]
     return _response(200, {"claimId": claim_id, "qrToken": claim.get("qrToken")})
 
 
+def _handle_get_nearby_points(query: dict[str, Any]) -> dict[str, Any]:
+    lat_val, err = _parse_coord(query.get("lat"), "lat")
+    if err or lat_val is None:
+        return _response(400, {"message": err})
+    lng_val, err = _parse_coord(query.get("lng"), "lng")
+    if err or lng_val is None:
+        return _response(400, {"message": err})
+
+    lat_f, lng_f = float(lat_val), float(lng_val)
+    if not (-90.0 <= lat_f <= 90.0) or not (-180.0 <= lng_f <= 180.0):
+        return _response(400, {"message": "lat must be -90..90 and lng must be -180..180"})
+
+    bundles = _scan_all(claims.BUNDLES_TABLE)
+    grouped: dict[str, dict[str, Any]] = {}
+    for b in bundles:
+        cp = str(b.get("collectionPoint", "")).strip()
+        if not cp or b.get("lat") is None or b.get("lng") is None:
+            continue
+        if cp not in grouped:
+            dist = trip.haversine_km(lat_f, lng_f, float(b["lat"]), float(b["lng"]))
+            grouped[cp] = {
+                "pointId": b["bundleId"],
+                "collectionPoint": cp,
+                "lat": b["lat"],
+                "lng": b["lng"],
+                "distanceKm": round(dist, 2),
+                "totalAvailable": 0,
+                "itemTypes": [],
+            }
+        grouped[cp]["totalAvailable"] += int(b.get("available", 0))
+        it = b.get("itemType")
+        if it and it not in grouped[cp]["itemTypes"]:
+            grouped[cp]["itemTypes"].append(it)
+
+    points = sorted(grouped.values(), key=lambda p: p["distanceKm"])
+    return _response(200, {"points": points})
+
+
+def _handle_post_donations(body: dict[str, Any]) -> dict[str, Any]:
+    donor_id, err = _require_str(body, "donorId")
+    if err or not donor_id:
+        return _response(400, {"message": err})
+
+    raw_item = body.get("item") if "item" in body else body.get("itemType")
+    if not isinstance(raw_item, str) or not raw_item.strip():
+        return _response(400, {"message": "item is required and must be a non-empty string"})
+    item = raw_item.strip().lower()
+
+    qty, err = _parse_int(body.get("quantity"), "quantity", minimum=1)
+    if err or qty is None:
+        return _response(400, {"message": err})
+
+    point_id, err = _require_str(body, "pointId")
+    if err or not point_id:
+        return _response(400, {"message": err})
+
+    ddb = claims.get_dynamodb_resource()
+    point_bundle = ddb.Table(claims.BUNDLES_TABLE).get_item(
+        Key={"bundleId": point_id},
+        ConsistentRead=True,
+    ).get("Item")
+    if not point_bundle:
+        return _response(404, {"message": f"Collection point {point_id} not found"})
+
+    donation = {
+        "donationId": f"don-{uuid.uuid4().hex[:12]}",
+        "donorId": donor_id,
+        "item": item,
+        "quantity": Decimal(qty),
+        "pointId": point_id,
+        "collectionPoint": point_bundle.get("collectionPoint", ""),
+        "status": "PLEDGED",
+        "createdAt": Decimal(int(time.time())),
+    }
+    # Pledge records donor intent only; Bundles stock never changes until Collection Point confirms.
+    ddb.Table(claims.DONATIONS_TABLE).put_item(Item=donation)
+    return _response(201, {"donation": donation})
+
+
+def _handle_get_donations(query: dict[str, Any]) -> dict[str, Any]:
+    donor_id = query.get("donorId")
+    point_id = query.get("pointId")
+    collection_point = query.get("collectionPoint")
+
+    if isinstance(donor_id, str) and donor_id.strip():
+        items = _scan_all(
+            claims.DONATIONS_TABLE,
+            FilterExpression="donorId = :d",
+            ExpressionAttributeValues={":d": donor_id.strip()},
+        )
+    elif isinstance(collection_point, str) and collection_point.strip():
+        items = _scan_all(
+            claims.DONATIONS_TABLE,
+            FilterExpression="collectionPoint = :cp",
+            ExpressionAttributeValues={":cp": collection_point.strip()},
+        )
+    elif isinstance(point_id, str) and point_id.strip():
+        items = _scan_all(
+            claims.DONATIONS_TABLE,
+            FilterExpression="pointId = :p",
+            ExpressionAttributeValues={":p": point_id.strip()},
+        )
+    else:
+        return _response(
+            400,
+            {"message": "donorId, collectionPoint, or pointId query parameter is required"},
+        )
+
+    items.sort(key=lambda d: -int(d.get("createdAt", 0)))
+    return _response(200, {"donations": items})
+
+
+def _handle_confirm_donation(donation_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    raw_rec = body["received_qty"] if "received_qty" in body else body.get("receivedQty")
+    received_qty: int | None = None
+    if raw_rec is not None:
+        received_qty, err = _parse_int(raw_rec, "received_qty", minimum=1)
+        if err:
+            return _response(400, {"message": err})
+
+    res = claims.confirm_donation(donation_id, received_qty=received_qty)
+    if res.get("ok"):
+        return _response(200, res)
+    return _response(_claim_error_status(res), res)
+
+
+def _handle_cancel_donation(donation_id: str) -> dict[str, Any]:
+    table = claims.get_dynamodb_resource().Table(claims.DONATIONS_TABLE)
+    try:
+        resp = table.update_item(
+            Key={"donationId": donation_id},
+            UpdateExpression="SET #st = :cancelled",
+            # Only cancel a pledge that has not already been received or cancelled.
+            ConditionExpression="attribute_exists(donationId) AND #st = :pledged",
+            ExpressionAttributeNames={"#st": "status"},
+            ExpressionAttributeValues={":cancelled": "CANCELLED", ":pledged": "PLEDGED"},
+            ReturnValues="ALL_NEW",
+        )
+        return _response(200, {"ok": True, "donation": resp["Attributes"]})
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            existing = table.get_item(Key={"donationId": donation_id}, ConsistentRead=True).get("Item")
+            if not existing:
+                return _response(404, {"message": f"Donation {donation_id} not found"})
+            return _response(
+                409,
+                {"message": f"Donation {donation_id} cannot be cancelled (status is '{existing.get('status')}')"},
+            )
+        raise
+
+
 # --- Main Lambda Entrypoint ---
 
 
@@ -581,6 +787,22 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         if segments == ["trip"] and method == "GET":
             return _handle_get_trip(query)
 
+        if segments == ["points", "nearby"] and method == "GET":
+            return _handle_get_nearby_points(query)
+
+        if segments == ["donations"]:
+            if method == "GET":
+                return _handle_get_donations(query)
+            if method == "POST":
+                return _handle_post_donations(body)
+
+        if len(segments) == 3 and segments[0] == "donations" and method == "POST":
+            donation_id, action = segments[1], segments[2]
+            if action == "confirm":
+                return _handle_confirm_donation(donation_id, body)
+            if action == "cancel":
+                return _handle_cancel_donation(donation_id)
+
         if len(segments) == 2 and segments[0] == "requests" and method == "PATCH":
             return _handle_patch_request(segments[1], body)
 
@@ -590,8 +812,14 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             if method == "POST":
                 return _handle_post_shelters(body)
 
-        if len(segments) == 3 and segments[0] == "shelters" and segments[2] == "approve" and method == "POST":
-            return _handle_approve_shelter(segments[1])
+        if len(segments) == 3 and segments[0] == "shelters" and method == "POST":
+            if segments[2] == "approve":
+                return _set_shelter_status(segments[1], "APPROVED")
+            if segments[2] == "reject":
+                return _set_shelter_status(segments[1], "REJECTED")
+
+        if segments == ["organiser", "summary"] and method == "GET":
+            return _handle_organiser_summary()
 
         if segments == ["claims"]:
             if method == "GET":

@@ -24,6 +24,7 @@ BUNDLES_TABLE = "Bundles"
 SHELTERS_TABLE = "Shelters"
 REQUESTS_TABLE = "Requests"
 CLAIMS_TABLE = "Claims"
+DONATIONS_TABLE = "Donations"
 
 # Claim TTL window: 2 hours (7200 seconds) from creation.
 CLAIM_TTL_SECONDS = 7200
@@ -443,6 +444,10 @@ def mark_delivered(
         deliv_qty = parsed
 
     now = int(time.time())
+    is_mismatch = deliv_qty != picked_qty
+    mismatch_note = (
+        f"COUNT MISMATCH: picked up {picked_qty}, delivered {deliv_qty}" if is_mismatch else ""
+    )
     audit_entry = [
         {
             "event": "delivered",
@@ -450,6 +455,14 @@ def mark_delivered(
             "ts": Decimal(now),
         }
     ]
+    if is_mismatch:
+        audit_entry.append(
+            {
+                "event": "count_mismatch",
+                "qty": Decimal(deliv_qty - picked_qty),
+                "ts": Decimal(now),
+            }
+        )
 
     try:
         # Atomically move quantity from onTheWay to delivered and mark claim delivered.
@@ -476,6 +489,8 @@ def mark_delivered(
                         "Key": _serialize_item({"claimId": claim_id}),
                         "UpdateExpression": (
                             "SET #st = :delivered, quantity = :deliv, "
+                            "pickedUpQty = :picked_qty, deliveredQty = :deliv, "
+                            "countMismatch = :mismatch, mismatchNote = :mnote, "
                             "audit = list_append(if_not_exists(audit, :empty_list), :entry)"
                         ),
                         # Only mark delivered if the claim exists, is 'picked_up', and qrToken matches.
@@ -486,7 +501,10 @@ def mark_delivered(
                                 ":delivered": "delivered",
                                 ":picked_up": "picked_up",
                                 ":qr_token": token_clean,
+                                ":picked_qty": Decimal(picked_qty),
                                 ":deliv": Decimal(deliv_qty),
+                                ":mismatch": is_mismatch,
+                                ":mnote": mismatch_note,
                                 ":empty_list": [],
                                 ":entry": audit_entry,
                             }
@@ -500,6 +518,9 @@ def mark_delivered(
             "claimId": claim_id,
             "status": "delivered",
             "quantity": deliv_qty,
+            "pickedUpQty": picked_qty,
+            "deliveredQty": deliv_qty,
+            "countMismatch": is_mismatch,
         }
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code")
@@ -770,3 +791,126 @@ def update_request_need(request_id: str, new_needed: int) -> dict[str, Any]:
         if code != "TransactionCanceledException":
             return {"ok": False, "message": f"DynamoDB error: {exc.response['Error'].get('Message', str(exc))}"}
         return {"ok": False, "message": f"Update failed due to concurrent change: {_cancellation_codes(exc)}"}
+
+
+def confirm_donation(donation_id: str, received_qty: int | None = None) -> dict[str, Any]:
+    """
+    Confirm a donor pledge at a collection point and increase bundle stock atomically.
+
+    Only succeeds if donation status == 'PLEDGED', so confirming twice never double-adds stock.
+    If the target bundle doesn't match the donated item type, creates a matching bundle at that
+    collection point inside the same transaction.
+    """
+    client = get_dynamodb_client()
+    donation = _get_item(client, DONATIONS_TABLE, {"donationId": donation_id})
+    if not donation:
+        return {"ok": False, "message": f"Donation {donation_id} not found"}
+
+    pledged_qty = int(donation.get("quantity", 0))
+    if received_qty is None:
+        actual_qty = pledged_qty
+    else:
+        parsed, err_msg = _parse_int(received_qty, "received_qty")
+        if err_msg or parsed is None:
+            return {"ok": False, "message": err_msg or "Invalid received_qty"}
+        actual_qty = parsed
+
+    point_id = donation["pointId"]
+    point_bundle = _get_item(client, BUNDLES_TABLE, {"bundleId": point_id})
+    if not point_bundle:
+        return {"ok": False, "message": f"Collection point bundle {point_id} not found"}
+
+    donated_item = str(donation.get("item", "blankets")).strip()
+    collection_point = str(donation.get("collectionPoint") or point_bundle.get("collectionPoint", ""))
+    qty_dec = Decimal(actual_qty)
+    now = int(time.time())
+
+    # Prefer the referenced bundle if its itemType matches; otherwise look for another bundle
+    # at the same collectionPoint with matching itemType before creating a new bundle.
+    target_bundle_id = point_id if point_bundle.get("itemType") == donated_item else None
+    if not target_bundle_id:
+        match_resp = client.scan(
+            TableName=BUNDLES_TABLE,
+            FilterExpression="collectionPoint = :cp AND itemType = :it",
+            ExpressionAttributeValues=_serialize_values({":cp": collection_point, ":it": donated_item}),
+            ConsistentRead=True,
+        )
+        matched = [_deserialize_item(r) for r in match_resp.get("Items", [])]
+        if matched and matched[0]:
+            target_bundle_id = matched[0]["bundleId"]
+    if target_bundle_id:
+        bundle_tx: dict[str, Any] = {
+            "Update": {
+                "TableName": BUNDLES_TABLE,
+                "Key": _serialize_item({"bundleId": target_bundle_id}),
+                "UpdateExpression": "SET #tot = #tot + :q, available = available + :q",
+                # Only increment stock if the collection point bundle still exists.
+                "ConditionExpression": "attribute_exists(bundleId)",
+                "ExpressionAttributeNames": {"#tot": "total"},
+                "ExpressionAttributeValues": _serialize_values({":q": qty_dec}),
+            }
+        }
+    else:
+        new_bundle_id = f"bundle-{uuid.uuid4().hex[:12]}"
+        target_bundle_id = new_bundle_id
+        bundle_tx = {
+            "Put": {
+                "TableName": BUNDLES_TABLE,
+                "Item": _serialize_item(
+                    {
+                        "bundleId": new_bundle_id,
+                        "collectionPoint": collection_point,
+                        "itemType": donated_item,
+                        "total": qty_dec,
+                        "available": qty_dec,
+                        "lat": point_bundle.get("lat", Decimal("11.0168")),
+                        "lng": point_bundle.get("lng", Decimal("76.9558")),
+                    }
+                ),
+                # Only insert the new bundle if its generated bundleId does not already exist.
+                "ConditionExpression": "attribute_not_exists(bundleId)",
+            }
+        }
+
+    try:
+        # Atomically mark donation RECEIVED and add received_qty to Bundles stock.
+        client.transact_write_items(
+            TransactItems=[
+                {
+                    "Update": {
+                        "TableName": DONATIONS_TABLE,
+                        "Key": _serialize_item({"donationId": donation_id}),
+                        "UpdateExpression": "SET #st = :received, receivedQuantity = :rq, confirmedAt = :ts",
+                        # Only confirm if status is still PLEDGED — prevents double-counting stock.
+                        "ConditionExpression": "attribute_exists(donationId) AND #st = :pledged",
+                        "ExpressionAttributeNames": {"#st": "status"},
+                        "ExpressionAttributeValues": _serialize_values(
+                            {
+                                ":received": "RECEIVED",
+                                ":pledged": "PLEDGED",
+                                ":rq": qty_dec,
+                                ":ts": Decimal(now),
+                            }
+                        ),
+                    }
+                },
+                bundle_tx,
+            ]
+        )
+        return {
+            "ok": True,
+            "donationId": donation_id,
+            "status": "RECEIVED",
+            "receivedQuantity": actual_qty,
+            "bundleId": target_bundle_id,
+        }
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code")
+        if code != "TransactionCanceledException":
+            return {"ok": False, "message": f"DynamoDB error: {exc.response['Error'].get('Message', str(exc))}"}
+        codes = _cancellation_codes(exc)
+        if codes and codes[0] == "ConditionalCheckFailed":
+            fresh = _get_item(client, DONATIONS_TABLE, {"donationId": donation_id})
+            status_now = fresh.get("status") if fresh else "missing"
+            return {"ok": False, "message": f"Donation {donation_id} is '{status_now}', expected 'PLEDGED'"}
+        return {"ok": False, "message": f"Confirm donation failed: {codes}"}

@@ -13,6 +13,7 @@ from botocore.exceptions import ClientError
 from claims import (
     BUNDLES_TABLE,
     CLAIMS_TABLE,
+    DONATIONS_TABLE,
     REGION,
     REQUESTS_TABLE,
     SHELTERS_TABLE,
@@ -55,6 +56,12 @@ TABLE_SPECS = [
                 "Projection": {"ProjectionType": "ALL"},
             }
         ],
+    },
+    {
+        "TableName": DONATIONS_TABLE,
+        "BillingMode": "PAY_PER_REQUEST",
+        "KeySchema": [{"AttributeName": "donationId", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "donationId", "AttributeType": "S"}],
     },
 ]
 

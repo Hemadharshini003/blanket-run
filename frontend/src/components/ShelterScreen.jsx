@@ -10,7 +10,8 @@ import {
 } from "../api";
 import QrScanner, { parseQrPayload } from "./QrScanner";
 import UrgencyBadge from "./UrgencyBadge";
-import { formatCountdown } from "../utils";
+import { formatCountdown, formatUpdatedLabel, useVisibilityPoll } from "../utils";
+import { Button, Card, EmptyState, ProgressBar, SkeletonList, StatusPill } from "./ui";
 
 export default function ShelterScreen({ initialShelterId, initialShelterName, demoTemp, onToast }) {
   const [activeShelterId, setActiveShelterId] = useState(initialShelterId);
@@ -37,7 +38,9 @@ export default function ShelterScreen({ initialShelterId, initialShelterName, de
 
   // Inline edit needed values per requestId
   const [editNeeds, setEditNeeds] = useState({});
+  const [dirtyNeeds, setDirtyNeeds] = useState({});
   const [savingReqId, setSavingReqId] = useState("");
+  const [updatedAt, setUpdatedAt] = useState(0);
 
   // QR delivery confirmation state
   const [deliveringClaim, setDeliveringClaim] = useState(null);
@@ -65,11 +68,16 @@ export default function ShelterScreen({ initialShelterId, initialShelterName, de
       );
       setActiveClaimsByReq(Object.fromEntries(claimEntries));
 
-      const nextEdits = {};
-      for (const r of allReqs) {
-        nextEdits[r.requestId] = String(r.needed);
-      }
-      setEditNeeds((prev) => (silent ? { ...nextEdits, ...prev } : nextEdits));
+      setEditNeeds((prev) => {
+        const nextEdits = {};
+        for (const r of allReqs) {
+          nextEdits[r.requestId] = dirtyNeeds[r.requestId]
+            ? prev[r.requestId]
+            : String(r.needed);
+        }
+        return nextEdits;
+      });
+      setUpdatedAt(Date.now());
       setError("");
     } catch (err) {
       setError(err.message);
@@ -78,39 +86,7 @@ export default function ShelterScreen({ initialShelterId, initialShelterName, de
     }
   }
 
-  // Initial load + 10-second polling paused when tab is hidden so Incoming Deliveries stays fresh.
-  useEffect(() => {
-    loadData();
-    let timerId = null;
-
-    const startPolling = () => {
-      if (timerId !== null) return;
-      timerId = window.setInterval(() => {
-        if (!document.hidden) {
-          loadData({ silent: true });
-        }
-      }, 10000);
-    };
-
-    const handleVisibility = () => {
-      if (document.hidden) {
-        if (timerId !== null) {
-          window.clearInterval(timerId);
-          timerId = null;
-        }
-      } else {
-        loadData({ silent: true });
-        startPolling();
-      }
-    };
-
-    if (!document.hidden) startPolling();
-    document.addEventListener("visibilitychange", handleVisibility);
-    return () => {
-      if (timerId !== null) window.clearInterval(timerId);
-      document.removeEventListener("visibilitychange", handleVisibility);
-    };
-  }, [demoTemp, activeShelterId]);
+  useVisibilityPoll(loadData, [demoTemp, activeShelterId]);
 
   useEffect(() => {
     const tick = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -175,6 +151,7 @@ export default function ShelterScreen({ initialShelterId, initialShelterName, de
     setSavingReqId(requestId);
     try {
       const res = await updateRequestNeed(requestId, val);
+      setDirtyNeeds((prev) => ({ ...prev, [requestId]: false }));
       const flagged = res.flaggedClaims && res.flaggedClaims.length > 0;
       onToast(
         "success",
@@ -216,264 +193,284 @@ export default function ShelterScreen({ initialShelterId, initialShelterName, de
   }
 
   return (
-    <div>
-      <section className="section">
-        <div className="card">
+    <div className="grid-2">
+      <div>
+        <section className="section">
+          <Card
+            title={`🏠 ${activeShelter ? activeShelter.name : initialShelterName}`}
+            pill={<StatusPill status={activeStatus}>{activeStatus}</StatusPill>}
+          >
+            {shelters.length > 0 && (
+              <div>
+                <label htmlFor="active-shelter-switch">Active shelter</label>
+                <select
+                  id="active-shelter-switch"
+                  value={activeShelterId}
+                  onChange={(e) => setActiveShelterId(e.target.value)}
+                >
+                  {shelters.map((s) => (
+                    <option key={s.shelterId} value={s.shelterId}>
+                      {s.name} ({s.status})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {activeStatus === "PENDING" && (
+              <div className="state-box error" style={{ marginTop: "10px" }}>
+                Waiting for approval from an organiser before posting requests.
+              </div>
+            )}
+          </Card>
+        </section>
+
+        <section className="section">
           <div className="section-header">
-            <h2>
-              {activeShelter ? activeShelter.name : initialShelterName}
-            </h2>
-            <span className={`badge ${activeStatus.toLowerCase()}`}>{activeStatus}</span>
+            <h2>Post a Request</h2>
           </div>
-
-          {shelters.length > 0 && (
-            <div>
-              <label htmlFor="active-shelter-switch">Active shelter</label>
-              <select
-                id="active-shelter-switch"
-                value={activeShelterId}
-                onChange={(e) => setActiveShelterId(e.target.value)}
-              >
-                {shelters.map((s) => (
-                  <option key={s.shelterId} value={s.shelterId}>
-                    {s.name} ({s.status})
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {activeStatus === "PENDING" && (
-            <div className="state-box error" style={{ marginTop: "10px" }}>
-              Waiting for approval from an organiser before posting requests.
-            </div>
-          )}
-        </div>
-      </section>
-
-      <section className="section">
-        <div className="section-header">
-          <h2>Post a Request</h2>
-        </div>
-        <form className="card form-grid" onSubmit={handleCreateRequest}>
-          <div className="row-2">
-            <div>
-              <label htmlFor="req-item">Item type</label>
-              <select
-                id="req-item"
-                value={itemType}
-                onChange={(e) => setItemType(e.target.value)}
-              >
-                <option value="blankets">blankets</option>
-                <option value="jackets">jackets</option>
-              </select>
-            </div>
-            <div>
-              <label htmlFor="req-needed">Needed</label>
-              <input
-                id="req-needed"
-                type="number"
-                min="1"
-                step="1"
-                value={needed}
-                onChange={(e) => setNeeded(e.target.value)}
-              />
-            </div>
-          </div>
-          <button type="submit" disabled={postingReq}>
-            {postingReq ? "Posting..." : "Post Request"}
-          </button>
-        </form>
-      </section>
-
-      <section className="section">
-        <div className="section-header">
-          <h2>Incoming Deliveries</h2>
-        </div>
-        {loading && <div className="state-box">Checking incoming deliveries...</div>}
-        {!loading && error && <div className="state-box error">{error}</div>}
-        {!loading && !error && incomingDeliveries.length === 0 && (
-          <div className="state-box">No active volunteer deliveries right now.</div>
-        )}
-        {!loading &&
-          !error &&
-          incomingDeliveries.map((c) => (
-            <div className="card" key={`alert-${c.claimId}`}>
-              <div className="section-header">
-                <span className="card-title">
-                  {c.notice || `${c.volunteerName} is delivering ${c.quantity} ${c.itemType}`}
-                </span>
-                <span className={`badge ${c.status}`}>{c.status}</span>
-              </div>
-              <div className="meta">
-                Window countdown: <strong>{formatCountdown(c.expiresAt, nowMs)}</strong>
-              </div>
-            </div>
-          ))}
-      </section>
-
-      <section className="section">
-        <div className="section-header">
-          <h2>My Requests</h2>
-          <button type="button" className="secondary" onClick={() => loadData()} disabled={loading}>
-            Refresh
-          </button>
-        </div>
-        {isDemoMode && <div className="demo-banner">Demo: simulated cold night</div>}
-        {loading && <div className="state-box">Loading shelter requests...</div>}
-        {!loading && error && <div className="state-box error">{error}</div>}
-        {!loading && !error && myRequests.length === 0 && (
-          <div className="state-box">No requests yet for this shelter.</div>
-        )}
-        {!loading &&
-          !error &&
-          myRequests.map((r) => {
-            const incomingClaims = (activeClaimsByReq[r.requestId] || []).filter(
-              (c) => c.status === "picked_up"
-            );
-            return (
-              <div className="card" key={r.requestId}>
-                <div className="card-title">{r.itemType}</div>
-                <div className="meta">
-                  Remaining: <strong>{r.remaining}</strong> · On the way: {r.onTheWay} · Delivered:{" "}
-                  {r.delivered}
-                </div>
-                <UrgencyBadge urgency={r.urgency} />
-                <div className="inline-edit">
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    aria-label="Edit needed quantity"
-                    value={editNeeds[r.requestId] ?? ""}
-                    onChange={(e) =>
-                      setEditNeeds((prev) => ({ ...prev, [r.requestId]: e.target.value }))
-                    }
-                  />
-                  <button
-                    type="button"
-                    disabled={savingReqId === r.requestId}
-                    onClick={() => handleSaveNeed(r.requestId)}
+          <Card>
+            <form className="form-grid" onSubmit={handleCreateRequest}>
+              <div className="row-2">
+                <div>
+                  <label htmlFor="req-item">Item type</label>
+                  <select
+                    id="req-item"
+                    value={itemType}
+                    onChange={(e) => setItemType(e.target.value)}
                   >
-                    {savingReqId === r.requestId ? "Saving..." : "Update Need"}
-                  </button>
+                    <option value="blankets">blankets</option>
+                    <option value="jackets">jackets</option>
+                  </select>
                 </div>
-
-                {incomingClaims.map((claim) => (
-                  <div className="qr-panel" key={claim.claimId}>
-                    <div className="meta" style={{ marginTop: 0 }}>
-                      <strong>{claim.volunteerName}</strong> picked up{" "}
-                      <strong>{claim.quantity}</strong> {r.itemType}.
-                    </div>
-                    <div className="btn-row">
-                      <button
-                        type="button"
-                        disabled={deliveringBusy}
-                        onClick={() => {
-                          setDeliveringClaim(claim);
-                          setReceivedQtyInput(String(claim.quantity));
-                        }}
-                      >
-                        Scan QR to confirm delivery
-                      </button>
-                    </div>
-
-                    {deliveringClaim?.claimId === claim.claimId && (
-                      <div style={{ marginTop: "10px" }}>
-                        <label htmlFor={`recv-qty-${claim.claimId}`}>Received count</label>
-                        <input
-                          id={`recv-qty-${claim.claimId}`}
-                          type="number"
-                          min="1"
-                          step="1"
-                          value={receivedQtyInput}
-                          onChange={(e) => setReceivedQtyInput(e.target.value)}
-                          disabled={deliveringBusy}
-                        />
-                        <QrScanner
-                          title="Scan Volunteer QR"
-                          disabled={deliveringBusy}
-                          onClose={() => setDeliveringClaim(null)}
-                          onResult={(raw) => handleDeliverScan(claim, raw)}
-                        />
-                      </div>
-                    )}
-                  </div>
-                ))}
+                <div>
+                  <label htmlFor="req-needed">Needed</label>
+                  <input
+                    id="req-needed"
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={needed}
+                    onChange={(e) => setNeeded(e.target.value)}
+                  />
+                </div>
               </div>
-            );
-          })}
-      </section>
+              <Button type="submit" disabled={postingReq}>
+                {postingReq ? "Posting..." : "Post Request"}
+              </Button>
+            </form>
+          </Card>
+        </section>
 
-      <section className="section">
-        <div className="section-header">
-          <h2>Register New Shelter</h2>
-        </div>
-        <form className="card form-grid" onSubmit={handleRegister}>
-          <div>
-            <label htmlFor="sh-name">Shelter name</label>
-            <input
-              id="sh-name"
-              type="text"
-              placeholder="e.g. RS Puram Night Shelter"
-              value={regName}
-              onChange={(e) => setRegName(e.target.value)}
-              required
+        <section className="section">
+          <div className="section-header">
+            <h2>Register New Shelter</h2>
+          </div>
+          <Card>
+            <form className="form-grid" onSubmit={handleRegister}>
+              <div>
+                <label htmlFor="sh-name">Shelter name</label>
+                <input
+                  id="sh-name"
+                  type="text"
+                  placeholder="e.g. RS Puram Night Shelter"
+                  value={regName}
+                  onChange={(e) => setRegName(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="row-2">
+                <div>
+                  <label htmlFor="sh-phone">Phone</label>
+                  <input
+                    id="sh-phone"
+                    type="text"
+                    value={regPhone}
+                    onChange={(e) => setRegPhone(e.target.value)}
+                    required
+                  />
+                </div>
+                <div>
+                  <label htmlFor="sh-people">People count</label>
+                  <input
+                    id="sh-people"
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={regPeople}
+                    onChange={(e) => setRegPeople(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+              <div className="row-2">
+                <div>
+                  <label htmlFor="sh-lat">Latitude</label>
+                  <input
+                    id="sh-lat"
+                    type="number"
+                    step="any"
+                    value={regLat}
+                    onChange={(e) => setRegLat(e.target.value)}
+                    required
+                  />
+                </div>
+                <div>
+                  <label htmlFor="sh-lng">Longitude</label>
+                  <input
+                    id="sh-lng"
+                    type="number"
+                    step="any"
+                    value={regLng}
+                    onChange={(e) => setRegLng(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+              <Button type="submit" disabled={registering}>
+                {registering ? "Registering..." : "Register Shelter"}
+              </Button>
+            </form>
+          </Card>
+        </section>
+      </div>
+
+      <div>
+        <section className="section">
+          <div className="section-header">
+            <h2>🚚 Incoming Deliveries</h2>
+          </div>
+          {loading && <SkeletonList count={1} />}
+          {!loading && error && <div className="state-box error">{error}</div>}
+          {!loading && !error && incomingDeliveries.length === 0 && (
+            <EmptyState
+              icon="🕒"
+              title="No incoming deliveries"
+              description="Volunteer ETAs appear here as soon as items are claimed."
             />
+          )}
+          {!loading &&
+            !error &&
+            incomingDeliveries.map((c) => (
+              <Card
+                key={`alert-${c.claimId}`}
+                hero
+                title={c.notice || `${c.volunteerName} is delivering ${c.quantity} ${c.itemType}`}
+                pill={<StatusPill status={c.status} />}
+              >
+                <div className="meta">
+                  🕒 Window countdown: <strong className="key-num">{formatCountdown(c.expiresAt, nowMs)}</strong>
+                </div>
+              </Card>
+            ))}
+        </section>
+
+        <section className="section">
+          <div className="section-header">
+            <div>
+              <h2>My Requests</h2>
+              {updatedAt > 0 && <span className="meta">{formatUpdatedLabel(updatedAt)}</span>}
+            </div>
+            <Button variant="secondary" onClick={() => loadData()} disabled={loading}>
+              Refresh
+            </Button>
           </div>
-          <div className="row-2">
-            <div>
-              <label htmlFor="sh-phone">Phone</label>
-              <input
-                id="sh-phone"
-                type="text"
-                value={regPhone}
-                onChange={(e) => setRegPhone(e.target.value)}
-                required
-              />
-            </div>
-            <div>
-              <label htmlFor="sh-people">People count</label>
-              <input
-                id="sh-people"
-                type="number"
-                min="1"
-                step="1"
-                value={regPeople}
-                onChange={(e) => setRegPeople(e.target.value)}
-                required
-              />
-            </div>
-          </div>
-          <div className="row-2">
-            <div>
-              <label htmlFor="sh-lat">Latitude</label>
-              <input
-                id="sh-lat"
-                type="number"
-                step="any"
-                value={regLat}
-                onChange={(e) => setRegLat(e.target.value)}
-                required
-              />
-            </div>
-            <div>
-              <label htmlFor="sh-lng">Longitude</label>
-              <input
-                id="sh-lng"
-                type="number"
-                step="any"
-                value={regLng}
-                onChange={(e) => setRegLng(e.target.value)}
-                required
-              />
-            </div>
-          </div>
-          <button type="submit" disabled={registering}>
-            {registering ? "Registering..." : "Register Shelter"}
-          </button>
-        </form>
-      </section>
+          {isDemoMode && <div className="demo-banner">Demo: simulated cold night</div>}
+          {loading && <SkeletonList count={2} />}
+          {!loading && error && <div className="state-box error">{error}</div>}
+          {!loading && !error && myRequests.length === 0 && (
+            <EmptyState
+              icon="🛏️"
+              title="No requests yet"
+              description="Post a blankets or jackets request for this shelter."
+            />
+          )}
+          {!loading &&
+            !error &&
+            myRequests.map((r) => {
+              const incomingClaims = (activeClaimsByReq[r.requestId] || []).filter(
+                (c) => c.status === "picked_up"
+              );
+              return (
+                <Card
+                  key={r.requestId}
+                  title={`${r.itemType === "jackets" ? "🧥" : "🛏️"} ${r.itemType}`}
+                  subtitle={`Remaining: ${r.remaining} · On the way: ${r.onTheWay} · Delivered: ${r.delivered}`}
+                  pill={<StatusPill status={r.remaining > 0 ? "OPEN" : "DELIVERED"}>{r.remaining > 0 ? "OPEN" : "FULFILLED"}</StatusPill>}
+                >
+                  <ProgressBar
+                    value={r.delivered}
+                    max={r.needed}
+                    label="Delivered"
+                    variant="green"
+                  />
+                  <UrgencyBadge urgency={r.urgency} />
+                  <div className="inline-edit">
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      aria-label="Edit needed quantity"
+                      value={editNeeds[r.requestId] ?? ""}
+                      onChange={(e) => {
+                        setDirtyNeeds((prev) => ({ ...prev, [r.requestId]: true }));
+                        setEditNeeds((prev) => ({ ...prev, [r.requestId]: e.target.value }));
+                      }}
+                    />
+                    <Button
+                      variant="secondary"
+                      disabled={savingReqId === r.requestId}
+                      onClick={() => handleSaveNeed(r.requestId)}
+                    >
+                      {savingReqId === r.requestId ? "Saving..." : "Update Need"}
+                    </Button>
+                  </div>
+
+                  {incomingClaims.map((claim) => (
+                    <div className="qr-panel" key={claim.claimId}>
+                      <div className="meta" style={{ marginTop: 0 }}>
+                        <strong>{claim.volunteerName}</strong> picked up{" "}
+                        <strong className="key-num">{claim.quantity}</strong> {r.itemType}.
+                      </div>
+                      <div className="btn-row">
+                        <Button
+                          disabled={deliveringBusy}
+                          onClick={() => {
+                            setDeliveringClaim(claim);
+                            setReceivedQtyInput(String(claim.quantity));
+                          }}
+                        >
+                          Scan QR to confirm delivery
+                        </Button>
+                      </div>
+
+                      {deliveringClaim?.claimId === claim.claimId && (
+                        <div style={{ marginTop: "10px" }}>
+                          <label htmlFor={`recv-qty-${claim.claimId}`}>Received count</label>
+                          <input
+                            id={`recv-qty-${claim.claimId}`}
+                            type="number"
+                            min="1"
+                            step="1"
+                            value={receivedQtyInput}
+                            onChange={(e) => setReceivedQtyInput(e.target.value)}
+                            disabled={deliveringBusy}
+                          />
+                          <QrScanner
+                            title="Scan Volunteer QR"
+                            disabled={deliveringBusy}
+                            onClose={() => setDeliveringClaim(null)}
+                            onResult={(raw) => handleDeliverScan(claim, raw)}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </Card>
+              );
+            })}
+        </section>
+      </div>
     </div>
   );
 }

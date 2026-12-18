@@ -99,7 +99,8 @@ Attach AWS managed policy `AWSLambdaBasicExecutionRole` (for CloudWatch Logs: `l
         "arn:aws:dynamodb:ap-south-1:<ACCOUNT_ID>:table/Shelters",
         "arn:aws:dynamodb:ap-south-1:<ACCOUNT_ID>:table/Requests",
         "arn:aws:dynamodb:ap-south-1:<ACCOUNT_ID>:table/Claims",
-        "arn:aws:dynamodb:ap-south-1:<ACCOUNT_ID>:table/Claims/index/byBundle"
+        "arn:aws:dynamodb:ap-south-1:<ACCOUNT_ID>:table/Claims/index/byBundle",
+        "arn:aws:dynamodb:ap-south-1:<ACCOUNT_ID>:table/Donations"
       ]
     }
   ]
@@ -108,7 +109,7 @@ Attach AWS managed policy `AWSLambdaBasicExecutionRole` (for CloudWatch Logs: `l
 
 ### (b) Local Developer IAM User
 
-Your personal IAM user (`aws configure`) only needs the same DynamoDB permissions above (plus `dynamodb:DeleteItem` on `Claims` if you re-run `seed_data.py`) for **local runs** (`setup_tables.py`, `seed_data.py`, `test_double_claim.py`, `lambda/test_handler.py`). Once deployed, the Lambda function uses `blanketrun-lambda-role`, not your user keys.
+Your personal IAM user (`aws configure`) only needs the same DynamoDB permissions above (plus `dynamodb:DeleteItem` on all tables if you re-run `reset_demo.py`) for **local runs** (`setup_tables.py`, `seed_data.py`, `reset_demo.py`, `test_double_claim.py`, `lambda/test_*.py`). Once deployed, the Lambda function uses `blanketrun-lambda-role`, not your user keys.
 
 ## Manual AWS Console Steps (Phase 2 Deploy — Region `ap-south-1`)
 

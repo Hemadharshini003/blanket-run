@@ -184,10 +184,40 @@ def run_tests() -> None:
     assert st == 403 and data["message"] == "Invalid QR code"
 
     st, data = _invoke(
-        f"POST /claims/{claim1_id}/deliver",
-        _api_event("POST", f"/claims/{claim1_id}/deliver", {"qrToken": claim1_token, "received_qty": 15}),
+        f"POST /claims/{claim1_id}/deliver (received_qty=12 vs picked 15 -> mismatch)",
+        _api_event("POST", f"/claims/{claim1_id}/deliver", {"qrToken": claim1_token, "received_qty": 12}),
     )
-    assert st == 200 and data["status"] == "delivered" and data["quantity"] == 15
+    assert (
+        st == 200
+        and data["status"] == "delivered"
+        and data["quantity"] == 12
+        and data["countMismatch"] is True
+        and data["pickedUpQty"] == 15
+        and data["deliveredQty"] == 12
+    )
+
+    print("\n=== 9a. Organiser summary stats, mismatch list, and shelter reject ===")
+    st, summary = _invoke("GET /organiser/summary", _api_event("GET", "/organiser/summary"))
+    assert st == 200 and summary["stats"]["totalDonated"] >= 65
+    assert any(m["claimId"] == claim1_id for m in summary["mismatches"])
+
+    st, rej_sh = _invoke(
+        "POST /shelters (to reject)",
+        _api_event(
+            "POST",
+            "/shelters",
+            {"name": "Fake Shelter", "lat": 11.01, "lng": 76.95, "phone": "+910000000000", "peopleCount": 10},
+        ),
+    )
+    assert st == 201
+    rej_id = rej_sh["shelter"]["shelterId"]
+    st, rej_res = _invoke(f"POST /shelters/{rej_id}/reject", _api_event("POST", f"/shelters/{rej_id}/reject"))
+    assert st == 200 and rej_res["shelter"]["status"] == "REJECTED"
+    st, _ = _invoke(
+        "POST /requests (rejected -> 403)",
+        _api_event("POST", "/requests", {"shelterId": rej_id, "itemType": "blankets", "needed": 10}),
+    )
+    assert st == 403
 
     print("\n=== 9b. Reduce request need below active claim -> flags needs_review ===")
     st, c_need = _invoke(
@@ -206,7 +236,7 @@ def run_tests() -> None:
     assert st == 201
     c_need_id = c_need["claim"]["claimId"]
     st, patch_res = _invoke(
-        f"PATCH /requests/{request_id} (needed=20 -> 5 remaining < 15 claimed)",
+        f"PATCH /requests/{request_id} (needed=20 -> 8 remaining < 15 claimed)",
         _api_event("PATCH", f"/requests/{request_id}", {"needed": 20}),
     )
     assert st == 200 and c_need_id in patch_res["flaggedClaims"]
