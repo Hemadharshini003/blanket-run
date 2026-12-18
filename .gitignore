@@ -1,0 +1,16 @@
+# Secrets & credentials
+.env
+.env.*
+!.env.example
+*.csv
+
+# Python / Lambda build artifacts
+.venv/
+__pycache__/
+*.pyc
+backend/lambda/lambda.zip
+lambda.zip
+
+# Frontend dependencies & build
+node_modules/
+dist/
